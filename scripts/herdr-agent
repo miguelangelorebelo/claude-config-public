@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# Run Claude Code agents inside the caller's herdr tree.
+#
+#   herdr-agent start <name> <brief-file> [claude args...]   new agent + brief, waits (Bash run_in_background)
+#   herdr-agent brief <name> <brief-file>                    send a brief to a running agent, waits
+#   herdr-agent read  <name> [lines]                         its latest screen lines (its report)
+#   herdr-agent close <name>                                 close the tab or pane that start made
+#
+# Where a new agent goes:
+#   top-level caller           -> a new tab "└ <name>" in the caller's workspace
+#   agent started by this tool -> a pane split inside that agent's own tab
+# Env: AGENT_MODEL (default claude-opus-5-5)  AGENT_EFFORT (default max; xhigh for the agents that an agent starts)
+# Generalizes jira-issue-to-merge/scripts/run_agent.sh.
+set -euo pipefail
+die() { echo "herdr-agent: $*" >&2; exit 1; }
+json() { python3 -c 'import json, sys
+try: d = json.load(sys.stdin)
+except ValueError: d = None
+for k in sys.argv[1].split("."): d = d.get(k) if isinstance(d, dict) else None
+print("" if d is None else d)' "$1"; }
+
+# Send a brief, wait until the agent settles, then print its status and latest lines.
+brief() {
+  herdr agent prompt "$NAME" "$(cat "$1")" --wait >/dev/null
+  echo "$NAME status=$(herdr agent get "$NAME" | json result.agent.agent_status)  (read: herdr-agent read $NAME · close: herdr-agent close $NAME)"
+  herdr agent read "$NAME" --source recent-unwrapped --lines 40
+}
+
+[ "${HERDR_ENV:-}" = 1 ] || die "not inside herdr"
+CMD=${1:-}; NAME=${2:-}
+[[ "$NAME" =~ ^[a-z][a-z0-9_-]{0,31}$ ]] || die "usage: herdr-agent start|brief|read|close <name> ... (name: a-z, 0-9, _ or -, max 32)"
+REG="$HOME/.local/state/herdr-agent/$(printf %s "${HERDR_SOCKET_PATH:-default}" | shasum | cut -c1-10)"
+mkdir -p "$REG"
+
+case "$CMD" in
+read)
+  exec herdr agent read "$NAME" --source recent-unwrapped --lines "${3:-60}"
+  ;;
+close)
+  [ -f "$REG/$NAME" ] || die "$NAME was not started by herdr-agent here"
+  read -r KIND TARGET <"$REG/$NAME"
+  herdr "$KIND" close "$TARGET" >/dev/null && rm -f "$REG/$NAME" && echo "closed $KIND $TARGET"
+  exit
+  ;;
+brief)
+  [ -s "${3:-}" ] || die "no brief at '${3:-}'"
+  brief "$3"
+  exit
+  ;;
+start) ;;
+*) die "unknown command '$CMD' (start | brief | read | close)" ;;
+esac
+
+BRIEF=${3:-}
+[ -s "$BRIEF" ] || die "no brief at '$BRIEF'"
+shift 3
+herdr agent get "$NAME" >/dev/null 2>&1 && die "an agent named $NAME already runs"
+MODEL=${AGENT_MODEL:-claude-opus-5-5}
+# A top-level session's agents (tabs) run at max; the agents they start (panes) at xhigh.
+DEFAULT_EFFORT=max; [ -z "${HERDR_AGENT_NAME:-}" ] || DEFAULT_EFFORT=xhigh
+EFFORT=${AGENT_EFFORT:-$DEFAULT_EFFORT}
+DIR=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
+
+# The parent's name shows in the child's sidebar row and in its session context.
+PARENT=${HERDR_AGENT_NAME:-$(herdr agent get "$HERDR_PANE_ID" 2>/dev/null | json result.agent.terminal_title_stripped || true)}
+PARENT=${PARENT:-main}
+ENVS=(--env "HERDR_AGENT_NAME=$NAME" --env "HERDR_AGENT_PARENT=$PARENT")
+
+if [ -n "${HERDR_AGENT_NAME:-}" ]; then
+  # A sub-agent's own agents stay inside its tab: split wide panes right, tall ones down.
+  read -r W H <<<"$(herdr pane layout --pane "$HERDR_PANE_ID" | python3 -c 'import json, sys
+l = json.load(sys.stdin)["result"]["layout"]; p = next(p for p in l["panes"] if p["pane_id"] == sys.argv[1])
+print(p["rect"]["width"], p["rect"]["height"])' "$HERDR_PANE_ID")"
+  DIRECTION=down; [ "$W" -gt $((H * 3)) ] && DIRECTION=right
+  PANE=$(herdr pane split --pane "$HERDR_PANE_ID" --direction "$DIRECTION" --cwd "$DIR" "${ENVS[@]}" --no-focus | json result.pane.pane_id)
+  [ -n "$PANE" ] || die "could not split a pane for $NAME"
+  herdr pane rename "$PANE" "$HERDR_AGENT_NAME › $NAME" >/dev/null
+  echo "pane $PANE" >"$REG/$NAME"
+else
+  TAB=$(herdr tab create --workspace "$HERDR_WORKSPACE_ID" --cwd "$DIR" --label "└ $NAME" "${ENVS[@]}" --no-focus)
+  PANE=$(printf %s "$TAB" | json result.root_pane.pane_id)
+  [ -n "$PANE" ] || die "could not create a tab for $NAME"
+  echo "tab $(printf %s "$TAB" | json result.tab.tab_id)" >"$REG/$NAME"
+fi
+herdr pane report-metadata "$PANE" --source herdr-agent --token "parent=from $PARENT" >/dev/null || true
+
+if ! OUT=$(herdr agent start "$NAME" --kind claude --pane "$PANE" --timeout 90000 -- \
+  -n "$NAME" --model "$MODEL" --effort "$EFFORT" --permission-mode auto "$@" 2>&1); then
+  case "$OUT" in
+  *agent_not_ready*)
+    echo "$NAME waits at a startup dialog (pane $PANE), so the brief was not sent:"
+    herdr agent read "$NAME" --source visible --lines 30 | grep -v '^[[:space:]]*$' | tail -8
+    echo "Show this to the user. Once it is answered: herdr-agent brief $NAME $BRIEF"
+    exit 3
+    ;;
+  *) die "could not start $NAME: $OUT" ;;
+  esac
+fi
+
+# The status line names the model the session really runs: an alias can resolve to an older one.
+if [[ "$MODEL" =~ ^claude-[a-z]+-[0-9]+(-[0-9]+)?$ ]]; then
+  LABEL=$(python3 -c 'import sys; p = sys.argv[1].removeprefix("claude-").split("-"); print(p[0].capitalize(), ".".join(p[1:]))' "$MODEL")
+  ok=
+  for _ in 1 2 3 4 5; do
+    if herdr agent read "$NAME" --source visible --lines 6 | grep -q "$LABEL · $EFFORT"; then ok=1; break; fi
+    sleep 1
+  done
+  [ -n "$ok" ] || die "$NAME does not show '$LABEL · $EFFORT'; brief not sent (pane $PANE)"
+fi
+
+brief "$BRIEF"

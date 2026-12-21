@@ -1,0 +1,41 @@
+# Write guard: one deny rule per line. A line that starts with # is a comment.
+# The user adds the rules with:
+#   ! python3 ~/.claude/skills/orchestrate-topics/scripts/guard.py <abs path>/.claude/settings.local.json init <abs path of this file>
+
+# git and GitHub
+Bash(git commit:*)
+Bash(git push:*)
+Bash(gh pr create:*)
+Bash(gh pr merge:*)
+Bash(gh pr comment:*)
+Bash(gh pr review:*)
+Bash(gh pr edit:*)
+Bash(gh pr ready:*)
+Bash(gh issue create:*)
+Bash(gh issue comment:*)
+Bash(gh issue edit:*)
+Bash(gh issue close:*)
+Bash(gh release:*)
+Bash(gh repo create:*)
+Bash(gh gist create:*)
+Bash(gh label create:*)
+Bash(gh secret set:*)
+Bash(gh workflow run:*)
+Bash(gh api -X:*)
+Bash(gh api --method:*)
+
+# Options before a subcommand pass the rules above (git -C <dir> commit), so deny them.
+# Run git in a worktree as: cd <worktree> && git ...   Put -R after the gh subcommand.
+Bash(git -C:*)
+Bash(git -c:*)
+Bash(gh -R:*)
+Bash(gh --repo:*)
+
+# Add the write tools of your session here, with their exact names, for example:
+# mcp__<tracker>__createIssue
+# mcp__<tracker>__transitionIssue
+# mcp__<docs>__update_page
+# mcp__<chat>__send_message
+# If a hook rewrites commands with a prefix, add the rewritten forms too, for example:
+# Bash(rtk git commit:*)
+# Bash(rtk git push:*)

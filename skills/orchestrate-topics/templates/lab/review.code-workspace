@@ -1,0 +1,10 @@
+{
+  // Git ignores .worktrees/, so VS Code shows no diffs for the worktrees in the main tree.
+  // Add one root for each worktree under review, for example:
+  // { "name": "<topic> (<agent>)", "path": "../.worktrees/<agent>" }
+  // The user opens it with: code <lab>/review.code-workspace
+  "folders": [
+    { "name": "{{program}} (main tree)", "path": ".." }
+  ],
+  "settings": { "files.exclude": { ".worktrees": true } }
+}

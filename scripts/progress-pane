@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Show a markdown file in a herdr pane beside the caller. The pane reloads the file when it
+changes and keeps the reader's scroll position: it draws one screen, so it never jumps to the end.
+
+  progress-pane open <file> [label]   a pane right of the caller, without focus; reused if open
+  progress-pane close <file>          close the pane that open made
+  progress-pane view <file>           the viewer that runs in the pane
+
+Keys in the pane: j/k, the arrows or the mouse wheel one line, space/b one page, g/G top/end, q quit.
+"""
+
+import hashlib
+import json
+import os
+import select
+import shlex
+import shutil
+import subprocess
+import sys
+import termios
+import tty
+
+DOWN, UP = ("j", "\x1b[B", "\x1bOB"), ("k", "\x1b[A", "\x1bOA")
+PAGE_DOWN, PAGE_UP = (" ", "\x1b[6~"), ("b", "\x1b[5~")
+HOME, END = ("g", "\x1b[H", "\x1bOH"), ("G", "\x1b[F", "\x1bOF")
+
+
+def die(message):
+    sys.exit(f"progress-pane: {message}")
+
+
+def herdr(*args):
+    return subprocess.run(["herdr", *args], capture_output=True, text=True)
+
+
+def record(path):
+    """The file that keeps the id of the pane that shows `path` on this herdr server."""
+    folder = os.path.expanduser("~/.local/state/progress-pane")
+    os.makedirs(folder, exist_ok=True)
+    key = f"{os.environ.get('HERDR_SOCKET_PATH', 'default')}:{path}"
+    return os.path.join(folder, hashlib.sha1(key.encode()).hexdigest()[:12])
+
+
+def open_pane(path, label):
+    if os.environ.get("HERDR_ENV") != "1" or "HERDR_PANE_ID" not in os.environ:
+        die("not inside herdr")
+    entry = record(path)
+    if os.path.exists(entry):
+        with open(entry) as f:
+            pane = f.read().strip()
+        if herdr("pane", "get", pane).returncode == 0:
+            print(f"{pane} already shows {path}")
+            return
+    split = herdr(
+        "pane",
+        "split",
+        "--pane",
+        os.environ["HERDR_PANE_ID"],
+        "--direction",
+        "right",
+        "--no-focus",
+    )
+    try:
+        pane = json.loads(split.stdout)["result"]["pane"]["pane_id"]
+    except (ValueError, KeyError, TypeError):
+        die(f"could not split a pane: {split.stderr.strip() or split.stdout.strip()}")
+    herdr("pane", "rename", pane, label)
+    herdr(
+        "pane",
+        "run",
+        pane,
+        f"{shlex.quote(os.path.abspath(__file__))} view {shlex.quote(path)}",
+    )
+    with open(entry, "w") as f:
+        f.write(pane)
+    print(
+        f"{pane} shows {path} (close it with: progress-pane close {shlex.quote(path)})"
+    )
+
+
+def close_pane(path):
+    entry = record(path)
+    if not os.path.exists(entry):
+        die(f"no pane shows {path}")
+    with open(entry) as f:
+        pane = f.read().strip()
+    herdr("pane", "close", pane)
+    os.remove(entry)
+    print(f"closed {pane}")
+
+
+def render(path, width):
+    """The file as glow draws it, or as plain text when glow is missing."""
+    if not os.path.exists(path):
+        return [f"  waiting for {path}"]
+    if shutil.which("glow"):
+        out = subprocess.run(
+            ["glow", "-s", "dark", "-w", str(width), path],
+            capture_output=True,
+            text=True,
+        )
+        if out.returncode == 0:
+            return out.stdout.rstrip("\n").split("\n")
+    with open(path) as f:
+        return f.read().rstrip("\n").split("\n")
+
+
+def keys(buffer):
+    """Split terminal input into keys: one character, or one escape sequence."""
+    while buffer:
+        size = (
+            4
+            if buffer.startswith(("\x1b[5", "\x1b[6"))
+            else 3
+            if buffer[0] == "\x1b"
+            else 1
+        )
+        yield buffer[:size]
+        buffer = buffer[size:]
+
+
+def scroll(key, top, height, total):
+    if key in DOWN:
+        return top + 1
+    if key in UP:
+        return top - 1
+    if key in PAGE_DOWN:
+        return top + height
+    if key in PAGE_UP:
+        return top - height
+    if key in HOME:
+        return 0
+    if key in END:
+        return total
+    return top
+
+
+def draw(path, lines, top, height, cols, rows):
+    end = min(top + height, len(lines))
+    status = f" {os.path.basename(path)} · lines {top + 1}-{end} of {len(lines)} · j/k scroll · g/G top/end · q quit"
+    body = "".join(f"{line}\x1b[0m\x1b[K\r\n" for line in lines[top:end])
+    sys.stdout.write(
+        f"\x1b[H{body}\x1b[J\x1b[{rows};1H\x1b[7m{status[:cols].ljust(cols)}\x1b[0m"
+    )
+    sys.stdout.flush()
+
+
+def view(path):
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    tty.setcbreak(fd)
+    # Alternate screen, wheel as arrow keys, no cursor, no line wrap (a long line must not scroll the screen).
+    sys.stdout.write("\x1b[?1049h\x1b[?1007h\x1b[?25l\x1b[?7l")
+    top, lines, seen, shown = 0, [], None, None
+    try:
+        while True:
+            cols, rows = shutil.get_terminal_size()
+            stamp = (
+                os.path.getmtime(path) if os.path.exists(path) else None,
+                cols,
+                rows,
+            )
+            if stamp != seen:
+                seen, lines = stamp, render(path, max(20, cols - 4))
+            height = rows - 1
+            top = max(0, min(top, len(lines) - height))
+            if (seen, top) != shown:
+                draw(path, lines, top, height, cols, rows)
+                shown = (seen, top)
+            if not select.select([fd], [], [], 1)[0]:
+                continue
+            for key in keys(os.read(fd, 64).decode(errors="ignore")):
+                if key == "q":
+                    return
+                top = scroll(key, top, height, len(lines))
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sys.stdout.write("\x1b[?7h\x1b[?25h\x1b[?1007l\x1b[?1049l")
+        sys.stdout.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+
+if __name__ == "__main__":
+    command, file = (sys.argv[1:3] + ["", ""])[:2]
+    if command not in ("open", "close", "view") or not file:
+        die("usage: progress-pane open <file> [label] | close <file> | view <file>")
+    file = os.path.abspath(file)
+    if command == "open":
+        open_pane(file, sys.argv[3] if len(sys.argv) > 3 else "progress")
+    elif command == "close":
+        close_pane(file)
+    else:
+        view(file)
