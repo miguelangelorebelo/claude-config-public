@@ -135,9 +135,9 @@ def scroll(key, top, height, total):
     return top
 
 
-def draw(path, lines, top, height, cols, rows):
+def draw(path, lines, top, height, cols, rows, hint):
     end = min(top + height, len(lines))
-    status = f" {os.path.basename(path)} · lines {top + 1}-{end} of {len(lines)} · j/k scroll · g/G top/end · q quit"
+    status = f" {os.path.basename(path)} · lines {top + 1}-{end} of {len(lines)} · j/k scroll · g/G top/end · {hint}"
     body = "".join(f"{line}\x1b[0m\x1b[K\r\n" for line in lines[top:end])
     sys.stdout.write(
         f"\x1b[H{body}\x1b[J\x1b[{rows};1H\x1b[7m{status[:cols].ljust(cols)}\x1b[0m"
@@ -145,7 +145,8 @@ def draw(path, lines, top, height, cols, rows):
     sys.stdout.flush()
 
 
-def view(path):
+def view(path, hint="q quit", stop=("q",)):
+    """Show the file until a key in `stop`, and return that key. pr-review uses this too."""
     fd = sys.stdin.fileno()
     saved = termios.tcgetattr(fd)
     tty.setcbreak(fd)
@@ -165,13 +166,13 @@ def view(path):
             height = rows - 1
             top = max(0, min(top, len(lines) - height))
             if (seen, top) != shown:
-                draw(path, lines, top, height, cols, rows)
+                draw(path, lines, top, height, cols, rows, hint)
                 shown = (seen, top)
             if not select.select([fd], [], [], 1)[0]:
                 continue
             for key in keys(os.read(fd, 64).decode(errors="ignore")):
-                if key == "q":
-                    return
+                if key in stop:
+                    return key
                 top = scroll(key, top, height, len(lines))
     except KeyboardInterrupt:
         pass

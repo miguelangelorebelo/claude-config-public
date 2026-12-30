@@ -1,0 +1,168 @@
+#!/usr/bin/python3
+"""docker for unattended reviews. pr-review puts this folder first in PATH.
+
+It labels what the run creates and notes the images that appear, so that the clean-up finds them.
+It refuses to stop, change, mount or remove anything that the run did not create.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+DOCKER = "/usr/local/bin/docker"
+RUN = os.environ["PR_REVIEW_RUN"]  # also the name of the run's Compose project
+FOLDER = Path(os.environ["PR_REVIEW_DIR"])
+LABEL = ["--label", f"pr-review={RUN}"]
+IMAGES = ["images", "--no-trunc", "--format", "{{.ID}} {{.Repository}}:{{.Tag}}"]
+
+READ = """ps ls list logs inspect top stats port wait diff images history version info events search help
+--version -v --help volume-ls volume-list volume-inspect network-ls network-list network-inspect system-df
+system-info buildx-ls buildx-inspect buildx-version buildx-du manifest-inspect context-ls context-show
+desktop-start desktop-status desktop-version""".split()
+CREATE = ["run", "create", "build", "buildx-build", "volume-create", "network-create"]
+TOUCH = """rm remove stop kill restart start pause unpause rename update exec attach cp volume-rm volume-remove
+network-rm network-remove network-connect network-disconnect""".split()
+COMPOSE_READ = ["ps", "ls", "logs", "config", "images", "port", "top", "version", "events", "stats"]
+COMPOSE_SWITCHES = [
+    "--compatibility",
+    "--dry-run",
+    "--all-resources",
+    "--verbose",
+]  # every other global flag has a value
+
+
+def refuse(what, why):
+    sys.exit(f"Blocked in an unattended review: docker {what}. {why} Don't look for a way around it.")
+
+
+def out(*args):
+    return subprocess.run([DOCKER, *args], capture_output=True, text=True)
+
+
+def owner(kind, name):
+    """The run that made a container, volume or network: "" for anyone else's, None when it does not exist."""
+    labels = ".Config.Labels" if kind == "container" else ".Labels"
+    found = out(kind, "inspect", name, "-f", f"{{{{json {labels}}}}}")
+    if found.returncode:
+        return None
+    labels = json.loads(found.stdout) or {}
+    return labels.get("pr-review") or labels.get("com.docker.compose.project") or ""
+
+
+def check(what, kind, name):
+    """Refuse when `name` exists and the run did not create it. True when it exists."""
+    by = owner(kind, name)
+    if by is not None and not by.startswith(RUN):
+        refuse(what, f"This review did not create the {kind} '{name}'.")
+    return by is not None
+
+
+def named_volumes(args):
+    """The named volumes in the -v, --volume and --mount options."""
+    for flag, value in zip(args, args[1:] + [""]):
+        if re.match(r"--(volume|mount)=", flag):
+            flag, value = flag.split("=", 1)
+        elif re.match(r"-v.", flag):
+            flag, value = "-v", flag[2:]
+        name = ""
+        if flag == "--volume" or re.fullmatch(r"-\w*v", flag):  # -v, or together with others as in -dv
+            name = value.split(":")[0] if ":" in value else ""
+        elif flag == "--mount":
+            name = "".join(re.findall(r"(?:^|,)(?:source|src)=([^,]*)", value))
+        if re.fullmatch(r"[A-Za-z0-9][\w.-]*", name):
+            yield name
+
+
+def run_and_note(args, builds):
+    """Run docker, then note the images that appeared meanwhile. `busy` stays behind when the command is killed."""
+    listed, first = out(*IMAGES), FOLDER / "images.before"
+    if listed.returncode:  # without this list, every image of the user would look new
+        sys.exit("Docker does not answer. Start it with: docker desktop start")
+    before = listed.stdout.splitlines()
+    if not first.exists():
+        first.write_text(listed.stdout)
+    busy = FOLDER / f"images.busy.{os.getpid()}"
+    busy.touch()
+    if builds:
+        (FOLDER / "built").touch()
+    code = subprocess.call([DOCKER, *args])
+    with open(FOLDER / "images", "a") as f:
+        f.writelines(f"{line}\n" for line in out(*IMAGES).stdout.splitlines() if line not in before)
+    busy.unlink()
+    sys.exit(code)
+
+
+def compose(args):
+    at = 1
+    while at < len(args) and args[at].startswith("-"):
+        if re.match(r"-[a-z].", args[at]):  # -pname is -p name
+            args[at : at + 1] = [args[at][:2], args[at][2:].lstrip("=")]
+        flag, _, value = args[at].partition("=")
+        if flag in ("-p", "--project-name") and not (value or args[at + 1]).startswith(RUN):
+            refuse("compose " + args[at], f"Use a project name that starts with {RUN}.")
+        at += 1 if value or flag in COMPOSE_SWITCHES else 2
+    verb = args[at] if at < len(args) else "help"
+    if verb in COMPOSE_READ + ["help"]:
+        os.execv(DOCKER, [DOCKER, *args])
+    if verb in ("push", "publish", "commit") or any(a.startswith("--rmi") for a in args):
+        refuse("compose " + verb, "The clean-up removes the images.")
+    # A volume or network with a fixed name in the Compose file can be the user's own.
+    config = out(*args[:at], "config", "--format", "json")
+    if config.returncode == 0:
+        for kind in ("volume", "network"):
+            for item in (json.loads(config.stdout).get(kind + "s") or {}).values():
+                check("compose " + verb, kind, (item or {}).get("name") or "")
+    if verb in ("down", "rm"):
+        args.insert(at + 1, "-v")
+        print(f"(this review runs compose {verb} with -v, so the volumes go too)", file=sys.stderr)
+    run_and_note(args, builds=verb == "build" or "--build" in args)
+
+
+def main(args):
+    if args[:1] == ["compose"]:
+        compose(args)
+    at = 0
+    if args[:1] in (["container"], ["image"]):  # `docker container stop` is `docker stop`
+        at = 1
+    elif args[:1] and args[0] in ("volume", "network", "system", "buildx", "manifest", "context", "desktop"):
+        at = 1
+    verb = "-".join(args[: at + 1] if at and args[0] not in ("container", "image") else args[at : at + 1]) or "help"
+    what, rest = " ".join(args[: at + 1]), args[at + 1 :]
+    if args[:2] in (["image", "rm"], ["image", "remove"]):
+        verb = "rmi"
+    if verb in CREATE:
+        for name in named_volumes(rest) if verb in ("run", "create") else ():
+            if not check(what, "volume", name):
+                out("volume", "create", *LABEL, name)  # docker would create it without a label
+        args[at + 1 : at + 1] = LABEL
+        if verb in ("volume-create", "network-create"):
+            os.execv(DOCKER, [DOCKER, *args])
+        run_and_note(args, builds="build" in verb)
+    if verb == "pull":
+        run_and_note(args, builds=False)
+    if verb in TOUCH:
+        kind = verb.split("-")[0] if "-" in verb else "container"
+        for word in rest:
+            if word.startswith("-") or (word.isdigit() and len(word) < 4):  # a flag, or the seconds of --timeout
+                continue
+            if verb == "cp" and ":" not in word:
+                continue
+            if check(what, kind, word.split(":")[0]) and verb == "exec":
+                break  # the rest is the command to run
+        if verb in ("rm", "remove"):
+            args.insert(at + 1, "-v")
+    elif verb not in READ:
+        refuse(
+            what,
+            "The clean-up removes images and cache by itself."
+            if "prune" in verb or verb == "rmi"
+            else "It is not on the list.",
+        )
+    os.execv(DOCKER, [DOCKER, *args])
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

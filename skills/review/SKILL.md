@@ -24,9 +24,43 @@ The argument is usually just a person's first name.
 - `#<n>` or a PR URL — that PR.
 - no argument — the PR for the current branch (`gh pr view --json number`).
 - `again`, `check again`, `recheck` — follow-up mode, see <followup>.
+- `unattended` at the end — Miguel is not there. Read <unattended> first.
 
 Name the PR you landed on (number, title, author) before doing anything else.
+
+Then look for a review that was made in advance (skip this with `unattended`):
+`~/.claude/skills/review/scripts/pr-review show <repo> <n>`
+
+- It prints a result: don't review again. Compare its head with the PR's head. Same head, show
+  it as your own <present> and stop there. New commits, check its findings again on the new
+  head and review those commits, then <present>.
+- It says that a review waits or runs: tell him, and ask if he wants to wait for it.
+- No result waits: go on.
 </resolve_target>
+
+<unattended>
+`pr-review` started this review in advance, in its own copy of the code. Miguel reads the
+answer later. These rules win over the rest of this file:
+
+- The current folder is the PR's code at its head. Skip `gh pr checkout` and <cleanup>, and
+  don't touch another checkout.
+- Never ask, post, approve or push. `gh`, `acli`, `docker` and `git push` are limited here. A
+  blocked command stays blocked: don't look for a way around it.
+- No clusters, cloud accounts, model downloads or model servers. What you can't prove without
+  them goes to the held-back list, with the reason. A skipped test is not a pass.
+- Docker is fine. Let it choose the port (`-p 127.0.0.1::5432`). If it is off, run
+  `docker desktop start`. Everything you start is removed after the run.
+- `$PR_REVIEW_DIR/review.md`, if it exists, is the last result, for an older head. On a first
+  review, check its findings again on this head, then review the new commits. With `again`, a
+  finding in it that he did not post is one that he cut: don't raise it again.
+- With `again`, follow <followup>, but write "ready to approve" instead of approving.
+- Do it all in this one turn. Wait for the agents and background commands that you start.
+- The first line of the answer is only `approve`, `<n> comments` or `<n> still open`. Then
+  <present>.
+
+When Miguel writes in this session he is back, and this section no longer applies. The
+clean-up has then removed the containers, temporary files and virtual environments of the run.
+</unattended>
 
 <gather>
 First check out the PR branch in the repo itself, so Miguel can read the code in his editor:
@@ -155,6 +189,12 @@ Report what you verified, not what you assumed. Say plainly when something is pr
 rather than the author's doing.
 </followup>
 
+<cleanup>
+When the review is done, remove what it started: containers with `docker rm -fv` (without
+`-v` their volumes stay on disk), images it pulled, servers, worktrees, virtual environments.
+Leave what was there before.
+</cleanup>
+
 <success_criteria>
 - The PR was found from a bare first name
 - Every shipped finding was proven by running something, and dated against the merge base
@@ -162,4 +202,5 @@ rather than the author's doing.
 - Nothing was posted or approved without an explicit go-ahead
 - The head SHA was re-checked immediately before posting
 - Comments went out as separate inline POSTs, with no summary comment
+- Nothing that the review started is still there
 </success_criteria>

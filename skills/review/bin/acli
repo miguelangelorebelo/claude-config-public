@@ -1,0 +1,7 @@
+#!/bin/bash
+# acli for unattended reviews: it only reads Jira tickets. pr-review puts this folder first in PATH.
+case "$1 $2 $3" in
+"jira workitem view" | "jira workitem search") exec /opt/homebrew/bin/acli "$@" ;;
+esac
+echo "Blocked: an unattended review only reads Jira tickets (jira workitem view or search). Don't look for a way around it." >&2
+exit 1

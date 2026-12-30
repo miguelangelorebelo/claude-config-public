@@ -1,0 +1,39 @@
+#!/bin/bash
+# gh for unattended reviews: it only reads. pr-review puts this folder first in PATH.
+GH=/opt/homebrew/bin/gh
+
+refuse() {
+  echo "Blocked: an unattended review only reads from GitHub, and '$*' is not on the list. Don't look for a way around it." >&2
+  exit 1
+}
+
+case "$1 $2" in
+"pr view" | "pr diff" | "pr list" | "pr checks" | "issue view" | "issue list" | "run view" | "run list" | \
+  "release view" | "release list" | "repo view" | "repo clone" | "search "*) exec "$GH" "$@" ;;
+"api "*) ;;
+*) refuse "gh $1 $2" ;;
+esac
+
+# gh api: GET, or a GraphQL query. Fields turn a call into a POST, unless the method is GET. Unknown flags are refused.
+args=("$@") method='' fields='' endpoint=''
+shift
+while [ $# -gt 0 ]; do
+  case "$1" in
+  -X | --method) method=$2; shift ;;
+  -X*) method=${1#-X} ;;
+  --method=*) method=${1#*=} ;;
+  -f | -F | --field | --raw-field) fields="$fields $2"; shift ;;
+  --field=* | --raw-field=*) fields="$fields ${1#*=}" ;;
+  -q | --jq | -t | --template | -H | --header | --cache | -p | --preview) shift ;;
+  --jq=* | --template=* | --header=* | --cache=* | --preview=* | --paginate | --slurp | -i | --include | --silent | --verbose) ;;
+  -*) refuse "gh api $1" ;;
+  *) endpoint=$1 ;;
+  esac
+  shift
+done
+if [ "$endpoint" = graphql ]; then
+  case "$fields" in *mutation* | *=@*) refuse "gh api graphql with a mutation or a file" ;; esac
+elif [ "${method:-GET}" != GET ] || { [ -n "$fields" ] && [ -z "$method" ]; }; then
+  refuse "gh api ${method:-POST} $endpoint"
+fi
+exec "$GH" "${args[@]}"

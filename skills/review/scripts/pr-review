@@ -1,0 +1,729 @@
+#!/usr/bin/python3
+"""Review teammates' open PRs in advance. Each review runs in its own tab of the herdr space "reviews".
+
+  pr-review tick [--dry-run]                   the hourly job: ask GitHub which PRs are ready, open a tab for each
+  pr-review run <repo> <number> first|again    review one PR in this terminal, clean up, show the result
+  pr-review show <repo> <number>               the result that waits: a page in a terminal, plain text for /review
+  pr-review list                               every PR it knows
+  pr-review clean                              remove what dead runs left behind
+  pr-review --selftest
+
+It never posts, approves or pushes. The repos are in ../repos.txt, one per line: owner/repo and its checkout.
+State and results are in ~/.local/state/pr-review/<repo>-<number>/. To pause, create the file `paused` there.
+"""
+
+import datetime
+import fcntl
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import uuid
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+from pathlib import Path
+from types import SimpleNamespace
+
+ME = Path(__file__).resolve()
+SKILL = ME.parent.parent
+STATE = Path.home() / ".local/state/pr-review"
+MODEL = ["--model", "claude-opus-5-6", "--effort", "max"]
+QUIET = datetime.timedelta(hours=1)  # a PR is ready when nothing was pushed for this long
+LIMIT = 90 * 60  # seconds for one review
+TRIES = 3  # for one head
+SIGNALS = signal.SIGHUP, signal.SIGTERM, signal.SIGINT  # a closed tab, a shutdown, ctrl+c
+IMAGES = ["docker", "images", "--no-trunc", "--format", "{{.ID}} {{.Repository}}:{{.Tag}}"]  # as in bin/docker
+
+# shortcut: reads the first 100 open PRs of a repo; add pages when a repo has more
+PRS = """r%d: repository(owner:"%s", name:"%s") { pullRequests(states:OPEN, first:100) { nodes {
+  number title isDraft headRefOid baseRefName reviewDecision author { login __typename }
+  commits(last:1) { nodes { commit { committedDate checkSuites(first:1) { nodes { createdAt } } } } }
+  reviews(last:1, author:"%s") { nodes { state submittedAt commit { oid } } } } } }"""
+
+
+def sh(*cmd, check=False):
+    """The output of a command. When it fails: "", or an error with `check`."""
+    try:
+        done = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, errors="replace", timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        if check:
+            raise RuntimeError(str(error))
+        return ""
+    if done.returncode and check:
+        raise RuntimeError(f"{' '.join(map(str, cmd[:4]))}: {done.stderr.strip()[-500:]}")
+    return "" if done.returncode else done.stdout.strip()
+
+
+def herdr(*args):
+    """The result of a herdr command, or None when it fails."""
+    try:
+        return json.loads(sh("herdr", *args))["result"]
+    except (ValueError, KeyError):
+        return None
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc)
+
+
+def when(text):
+    return datetime.datetime.fromisoformat(text.replace("Z", "+00:00")) if text else None
+
+
+def repos():
+    """{name: (owner/name, checkout)} from repos.txt."""
+    rows = [line.split("#")[0].split(None, 1) for line in (SKILL / "repos.txt").read_text().splitlines()]
+    return {row[0].split("/")[1]: (row[0], Path(row[1].strip()).expanduser()) for row in rows if row}
+
+
+def folder(repo, number):
+    return STATE / f"{repo}-{number}"
+
+
+def folders():
+    return sorted(p for p in STATE.iterdir() if p.is_dir())
+
+
+def load(path):
+    try:
+        return json.loads((path / "state.json").read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save(path, **changes):
+    new = path / "state.new"
+    new.write_text(json.dumps({**load(path), **changes}, indent=1))
+    new.replace(path / "state.json")
+
+
+def process(state):
+    """What runs in a PR's tab: "review" (this script), "session" (you opened the result) or "". A pid can be reused."""
+    line = sh("/bin/ps", "-ww", "-o", "command=", "-p", state.get("pid") or 0)
+    if ME.name in line:
+        return "review"
+    return "session" if state.get("session") and state["session"] in line else ""
+
+
+# --- which PRs to review, and when
+
+
+def poll():
+    """{(repo, number): (pr, your last review)} of every open PR. An error when GitHub does not answer in full."""
+    login = sh("gh", "api", "user", "--jq", ".login", check=True)
+    parts = [PRS % (i, *slug.split("/"), login) for i, (slug, _) in enumerate(repos().values())]
+    data = json.loads(sh("gh", "api", "graphql", "-f", "query={" + " ".join(parts) + "}", check=True))["data"]
+    found = {}
+    for i, repo in enumerate(repos()):
+        for p in data[f"r{i}"]["pullRequests"]["nodes"]:
+            author, commit = p["author"] or {}, p["commits"]["nodes"][0]["commit"]
+            suites, reviews = commit["checkSuites"]["nodes"], p["reviews"]["nodes"]
+            pr = SimpleNamespace(
+                title=p["title"],
+                author=author.get("login", "ghost"),
+                own=author.get("login") == login,
+                bot=author.get("__typename") != "User",
+                draft=p["isDraft"],
+                head=p["headRefOid"],
+                base=p["baseRefName"],
+                decision=p["reviewDecision"],
+                # the check suite starts at the push; a commit can be pushed a day after it was made
+                pushed_at=when(suites[0]["createdAt"] if suites else commit["committedDate"]),
+            )
+            mine = None
+            if reviews:  # a review that you have not submitted has no time: you are at it now
+                r = reviews[0]
+                mine = SimpleNamespace(
+                    state=r["state"], commit=(r["commit"] or {}).get("oid"), at=when(r["submittedAt"]) or now()
+                )
+            found[repo, p["number"]] = pr, mine
+    return found
+
+
+def wanted(pr, mine, result, at):
+    """The review that a PR needs: "first", "again" or None. `mine` is your last review, `result` our last run."""
+    if pr.draft or pr.bot or pr.own:
+        return None
+    if mine and (mine.state == "APPROVED" or mine.commit == pr.head):
+        return None  # done, or the author's turn
+    if not mine and pr.decision == "APPROVED":
+        return None
+    if result and result.head == pr.head:
+        return None
+    if result and result.opened_at and not (mine and mine.at > result.opened_at):
+        return None  # you saw the result and posted nothing
+    if at - pr.pushed_at < QUIET:
+        return None
+    return "again" if mine else "first"
+
+
+def last_result(state):
+    """Our last run as `wanted` needs it. After TRIES failures a head counts as reviewed."""
+    if state.get("phase") == "ready" or (state.get("phase") == "failed" and state["failures"] >= TRIES):
+        return SimpleNamespace(head=state["head"], opened_at=when(state.get("opened_at")))
+    return None
+
+
+def blocker():
+    """Why no review may start now, or ""."""
+    if (STATE / "paused").exists():
+        return "paused"
+    power = sh("pmset", "-g", "batt")
+    charge = re.search(r"(\d+)%", power)
+    if "AC Power" not in power and charge and int(charge.group(1)) < 40:
+        return f"on battery at {charge.group(1)}%"
+    if sh("sysctl", "-n", "kern.memorystatus_vm_pressure_level") == "4":
+        return "memory pressure is critical"
+    if shutil.disk_usage(STATE).free < 15e9:
+        return "less than 15 GB of disk is free"
+    return ""
+
+
+# --- herdr
+
+
+def in_tab(path, label, *command):
+    """Run this script in a tab of the space "reviews". The tab closes when the command ends."""
+    state = load(path)
+    old = herdr("tab", "get", state.get("tab") or "none")
+    if old and old["tab"]["label"] == label and not state.get("opened_at") and not process(state):
+        pane = state["pane"]  # herdr restarted and restored this tab as an empty shell
+    else:
+        spaces = {w["label"]: w["workspace_id"] for w in herdr("workspace", "list")["workspaces"]}
+        if "reviews" in spaces:
+            made = herdr(
+                "tab", "create", "--workspace", spaces["reviews"], "--cwd", STATE, "--label", label, "--no-focus"
+            )
+        else:
+            made = herdr("workspace", "create", "--cwd", STATE, "--label", "reviews", "--no-focus")
+            herdr("tab", "rename", made["tab"]["tab_id"], label)
+        pane = made["root_pane"]["pane_id"]
+    herdr("pane", "run", pane, "exec " + shlex.join(map(str, [ME, *command])))
+    for _ in range(40):  # wait until it has registered: the runs queue in this order
+        if load(path).get("pid") != state.get("pid"):
+            break
+        time.sleep(0.5)
+
+
+def here():
+    """This process and its tab, for the state file."""
+    return {"pid": os.getpid(), "tab": os.environ.get("HERDR_TAB_ID"), "pane": os.environ.get("HERDR_PANE_ID")}
+
+
+def status(state, title):
+    """This tab in herdr's sidebar. `idle` shows as done until you look at it."""
+    print(f"\x1b]0;{printable(title)}\x07", end="", flush=True)
+    if os.environ.get("HERDR_PANE_ID"):
+        source = ["--source", "pr-review", "--agent", "review"]
+        herdr("pane", "report-agent", os.environ["HERDR_PANE_ID"], *source, "--state", state)
+
+
+def printable(text):
+    """PR titles are other people's text: no control characters in the terminal."""
+    return "".join(c for c in text if c.isprintable())
+
+
+def notify(title, body):
+    script = (
+        'on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv) sound name "Glass"\nend run'
+    )
+    sh("osascript", "-e", script, printable(title), printable(body))
+
+
+# --- the hourly job
+
+
+def say(text):
+    print(f"{datetime.datetime.now():%F %T} {text}", flush=True)
+
+
+def tick(dry_run=False):
+    if not dry_run:
+        with open(STATE / "lock", "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if any(load(path).get("phase") == "running" for path in folders()):
+                    say("cleaning up after a dead run")
+                    clean()
+            except BlockingIOError:
+                pass  # a review runs now
+    why = blocker() or ("" if herdr("workspace", "list") else "herdr does not run")
+    if why:
+        return say(f"no poll: {why}")
+    prs = poll()
+    if not dry_run:
+        for path in folders():
+            sync(path, prs)
+    picks = []
+    for (repo, number), (pr, mine) in prs.items():
+        state = load(folder(repo, number))
+        if state.get("phase") in ("waiting", "running") and process(state):
+            continue
+        mode = wanted(pr, mine, last_result(state), now())
+        if mode:
+            picks.append((mode == "first", pr.pushed_at, repo, number, mode, pr))
+    say(f"{len(prs)} open PRs, {len(picks)} ready")
+    for _, _, repo, number, mode, pr in sorted(picks, key=lambda pick: pick[:4]):  # re-checks first, then the oldest
+        say(f"  {repo} #{number} {mode} ({pr.author}: {printable(pr.title)})")
+        if not dry_run:
+            in_tab(folder(repo, number), f"#{number} {pr.author}", "run", repo, number, mode, pr.head)
+
+
+def sync(path, prs):
+    """Bring one PR's folder and tab in line with GitHub and herdr."""
+    state = load(path)
+    pr, mine = prs.get((state.get("repo"), state.get("number")), (None, None))
+    waits = state.get("phase") in ("ready", "failed") and not state.get("opened_at")
+    by_hand = waits and mine and mine.at > when(state["started_at"])
+    live = process(state)
+    if waits and live and (by_hand or not pr):
+        herdr("tab", "close", state["tab"])
+        live = ""
+    if not pr:
+        if not live:  # a session that you opened still uses the folder
+            shutil.rmtree(path, ignore_errors=True)
+    elif by_hand:
+        save(path, phase=None)
+    elif waits and state["phase"] == "ready" and not live:
+        if herdr("tab", "get", state["tab"] or "none"):  # herdr restarted
+            in_tab(path, f"#{state['number']} {state['author']}", "show", state["repo"], state["number"])
+        else:  # you closed the tab
+            save(path, opened_at=now().isoformat())
+
+
+# --- one review
+
+
+def run(repo, number, mode, head=None):
+    """`head` is the commit that the hourly job saw. Without it, you asked for this review yourself."""
+    path = folder(repo, number)
+    path.mkdir(exist_ok=True)
+    old = load(path)
+    if old.get("phase") in ("waiting", "running") and process(old):
+        sys.exit(f"A review of #{number} already waits or runs.")
+    for sig in SIGNALS:
+        signal.signal(sig, hand_over)
+    save(path, repo=repo, number=int(number), phase="waiting", **here())
+    status("working", f"#{number} waits for its turn")
+    print(f"#{number} of {repo} waits for its turn: one review at a time.")
+    with open(STATE / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            pr, mine = poll().get((repo, int(number)), (None, None))
+            why = blocker() or ("" if pr else "the PR is not open")
+        except RuntimeError as error:
+            why = str(error)
+        if head and not why:  # the wait can take hours: is this review still needed?
+            before = last_result({**load(path), "phase": old.get("phase")})
+            why = "" if pr.head == head and wanted(pr, mine, before, now()) else "it changed while this waited"
+        if not why and sh("git", "-C", path / "code", "status", "--porcelain"):  # from a session that you opened
+            why = f"{path}/code has changes that are not committed"
+            notify(f"#{number} {pr.author}: no new review", f"Commit or discard the changes in {path}/code")
+        if why:
+            save(path, **{key: old.get(key) for key in ("phase", "pid", "tab", "pane")})
+            sys.exit(f"#{number} is skipped: {why}. The next poll decides.")
+        clean()
+        if process(old) == "review":
+            herdr("tab", "close", old["tab"])  # it shows the result that this run replaces
+        failures = old.get("failures", 0) if old.get("head") == pr.head else 0
+        facts = {"author": pr.author, "title": pr.title, "head": pr.head, "mode": mode, "started_at": now().isoformat()}
+        docker_was_off = not sh("docker", "version", "-f", "{{.Server.Version}}")
+        save(path, phase="running", failures=failures, opened_at=None, docker_was_off=docker_was_off, **facts)
+        status("working", f"#{number} {pr.author}: {'re-check' if mode == 'again' else 'review'} runs")
+        print(f"\n{printable(pr.title)}\n{pr.author}, {pr.head[:7]}, since {datetime.datetime.now():%H:%M}.")
+        print("This can take an hour. Close the tab to stop it.")
+        why = ""
+        try:
+            text, session = review(path, repo, number, pr, mode)
+        except (RuntimeError, ValueError, OSError) as error:
+            why = str(error)
+        clean(keep_code=True)
+        if why:
+            fail(path, why)
+        else:
+            (path / "review.md").write_text(text + "\n")
+            line = text.strip().splitlines()[0].strip("*#`. ")
+            verdict = printable(line) if len(line) <= 40 else "done"
+            save(path, phase="ready", verdict=verdict, session=session, finished_at=now().isoformat())
+    for sig in SIGNALS:
+        signal.signal(sig, signal.SIG_DFL)
+    if not why:
+        notify(f"#{number} {pr.author}: {verdict}", pr.title)
+        show(repo, number)
+    elif not head or load(path)["failures"] >= TRIES:  # else the tab closes, and the next poll tries again
+        status("idle", f"#{number} {pr.author}: failed")
+        input(f"\nThe review failed: {why}\n\nThe log is {path}/run.log. Press Enter to close.")
+
+
+def hand_over(*_):
+    """The tab was closed. herdr kills this process within a second, so a detached one cleans up."""
+    subprocess.Popen(
+        [ME, "clean"],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    os._exit(1)
+
+
+def fail(path, why):
+    with open(path / "run.log", "a") as log:
+        log.write(f"\n{now().isoformat()} failed: {why}\n")
+    state = load(path)
+    failures = state.get("failures", 0) + 1
+    save(path, phase="failed", failures=failures)
+    if failures == TRIES:
+        notify(f"#{state['number']} {state['author']}: the review failed {TRIES} times", why)
+
+
+def review(path, repo, number, pr, mode):
+    """Run the skill on a clean copy of the PR's code. Returns its answer and its session id."""
+    checkout, code, tmp = repos()[repo][1], path / "code", path / "tmp"
+
+    def git(where, *args):
+        return sh("git", "-C", where, *args, check=True)
+
+    git(checkout, "worktree", "prune")
+    git(checkout, "fetch", "-q", "--no-write-fetch-head", "origin", f"pull/{number}/head", pr.base)
+    if (code / ".git").exists():
+        git(code, "checkout", "-q", "--detach", pr.head)
+    else:
+        shutil.rmtree(code, ignore_errors=True)
+        git(checkout, "worktree", "add", "-q", "--detach", code, pr.head)
+    tmp.mkdir(exist_ok=True)
+
+    name = path.name.lower().replace(".", "-")
+    limits = {
+        "PR_REVIEW_RUN": f"pr-review-{name}",
+        "PR_REVIEW_DIR": path,
+        "COMPOSE_PROJECT_NAME": f"pr-review-{name}",  # without it, compose uses your own project and database
+        "KUBECONFIG": "/dev/null",
+        "AWS_CONFIG_FILE": "/dev/null",
+        "AWS_SHARED_CREDENTIALS_FILE": "/dev/null",
+        "CLOUDSDK_CONFIG": tmp / "gcloud",
+        "HF_HUB_OFFLINE": "1",
+        "GIT_CONFIG_COUNT": "2",
+        "GIT_CONFIG_KEY_0": "url.blocked://.pushInsteadOf",
+        "GIT_CONFIG_VALUE_0": "https://",
+        "GIT_CONFIG_KEY_1": "url.blocked://.pushInsteadOf",
+        "GIT_CONFIG_VALUE_1": "git@",
+        "MISE_TRUSTED_CONFIG_PATHS": STATE,
+        "TMPDIR": tmp,
+    }
+    # The shell profile resets PATH in each command, so the wrappers come first only through this file.
+    exports = [f"export {key}={shlex.quote(str(value))}" for key, value in limits.items()]
+    (path / "env.sh").write_text("\n".join([*exports, f'export PATH={shlex.quote(str(SKILL / "bin"))}:"$PATH"', ""]))
+    env = {key: value for key, value in os.environ.items() if not key.startswith("HERDR_")}
+    env.update({key: str(value) for key, value in limits.items()})
+    env.update(CLAUDE_ENV_FILE=str(path / "env.sh"), CLAUDE_CODE_TMPDIR=str(tmp))
+
+    session = str(uuid.uuid4())
+    # No hooks: the rtk hook rewrites commands after auto mode has checked them, and auto mode then blocks them.
+    settings = {"disableAllHooks": True, "permissions": {"deny": ["Edit(~/.claude/**)"]}}
+    command = ["taskpolicy", "-c", "utility", "caffeinate", "-i", os.environ.get("PR_REVIEW_CLAUDE", "claude")]
+    command += ["-p", f"/review #{number} {'again ' if mode == 'again' else ''}unattended", "--session-id", session]
+    command += ["--name", f"#{number} {pr.author}", *MODEL, "--permission-mode", "auto", "--permission-prompts", "none"]
+    command += ["--strict-mcp-config", "--tools", "Bash,Read,Edit,Write,Skill,Agent,WebFetch,WebSearch"]
+    command += ["--settings", json.dumps(settings), "--output-format", "json"]
+    # The answer goes to a file: a pipe stays open as long as a server that the run left behind.
+    with open(path / "run.log", "w") as log, open(path / "answer.json", "w+") as out:
+        claude = subprocess.Popen(
+            command, cwd=code, env=env, start_new_session=True, stdin=subprocess.DEVNULL, stdout=out, stderr=log
+        )
+        try:
+            claude.wait(timeout=LIMIT)
+        except subprocess.TimeoutExpired:
+            os.killpg(claude.pid, signal.SIGTERM)
+            raise RuntimeError(f"stopped after {LIMIT // 60} minutes")
+        out.seek(0)
+        answer = json.loads(out.read() or "{}")
+    if answer.get("is_error") or not answer.get("result"):
+        raise RuntimeError(answer.get("result") or answer.get("subtype") or f"no answer, exit code {claude.returncode}")
+    return answer["result"], session
+
+
+# --- clean-up
+
+
+def clean(keep_code=False):
+    """Remove what reviews left behind. The caller holds the lock: a run that is not the caller's is dead."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in marked():
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                pass
+        for _ in range(10):
+            if not marked():
+                break
+            time.sleep(0.5)
+    runs = [path for path in folders() if load(path).get("phase") == "running"]
+    clean_docker(any(load(path).get("docker_was_off") for path in runs))
+    for path in runs:
+        shutil.rmtree(path / "tmp", ignore_errors=True)
+        if keep_code:  # only the source stays
+            sh("git", "-C", path / "code", "reset", "-q", "--hard")
+            sh("git", "-C", path / "code", "clean", "-ffdxq")
+        else:
+            shutil.rmtree(path / "code", ignore_errors=True)
+            fail(path, "it stopped before the end")
+
+
+def marked():
+    """The processes with a run's marker in their environment. Never Docker Desktop, which a run may have started."""
+    both, plain = (  # `ps -E` adds the environment to the arguments; only the environment counts
+        [row.split(None, 1) for row in sh("/bin/ps", flags, "-o", "pid=,command=").splitlines()]
+        for flags in ("-axEww", "-axww")
+    )
+    arguments = dict(row for row in plain if len(row) == 2)
+    return [
+        int(pid)
+        for pid, line in (row for row in both if len(row) == 2)
+        if " PR_REVIEW_RUN=pr-review-" in line[len(arguments.get(pid, line)) :]
+        and not line.startswith("/Applications/Docker.app/")
+    ]
+
+
+def clean_docker(stop_it):
+    if not sh("docker", "version", "-f", "{{.Server.Version}}"):
+        return  # it is off: the images file stays, and the next run cleans up
+    labels = '{{.Label "pr-review"}} {{.Label "com.docker.compose.project"}}'
+    for kind, key, remove in ("container", "ID", ["rm", "-fv"]), ("network", "ID", ["rm"]), ("volume", "Name", ["rm"]):
+        everything = ["-a"] if kind == "container" else []
+        rows = sh("docker", kind, "ls", *everything, "--format", "{{.%s}} %s" % (key, labels)).splitlines()
+        ours = [row.split()[0] for row in rows if " pr-review-" in row]
+        if ours:
+            sh("docker", kind, *remove, *ours)
+    for path in folders():
+        before, new = (
+            set(f.read_text().splitlines()) if f.exists() else set() for f in (path / "images.before", path / "images")
+        )
+        there = set(sh(*IMAGES).splitlines())
+        if any(path.glob("images.busy.*")):  # a killed command could not note its images
+            new |= there - before
+        for image, tag in (line.split(" ", 1) for line in new & there):
+            sh("docker", "rmi", image if "<none>" in tag else tag)  # an image in use stays
+        there = [line.split(" ", 1) for line in sh(*IMAGES).splitlines()]
+        for image, tag in (line.split(" ", 1) for line in before):  # give back a tag that a build or pull took over
+            if image in [i for i, _ in there] and tag not in [t for _, t in there]:
+                sh("docker", "tag", image, tag)
+        if (path / "built").exists():
+            sh("docker", "builder", "prune", "-f")
+        for file in [*path.glob("images*"), path / "built"]:
+            file.unlink(missing_ok=True)
+    for _ in range(15 if stop_it else 0):  # test libraries need some seconds to remove their containers
+        if sh("docker", "info", "-f", "{{.ContainersRunning}}") == "0":
+            sh("docker", "desktop", "stop")
+            break
+        time.sleep(2)
+
+
+# --- the result
+
+
+def show(repo, number):
+    path = folder(repo, number)
+    state = load(path)
+    title = f"#{number} {state.get('author')}: {state.get('verdict')}"
+    if not sys.stdout.isatty():  # /review asks
+        if state.get("phase") in ("waiting", "running") and process(state):
+            print(f'An unattended review of #{number} is {state["phase"]} now, in the herdr space "reviews".')
+        elif state.get("phase") == "ready" and not state.get("opened_at"):
+            print(
+                f"Unattended review of {state['head']}, finished {state['finished_at']}:\n\n{(path / 'review.md').read_text()}"
+            )
+            save(path, opened_at=now().isoformat())
+            if process(state) == "review":
+                herdr("tab", "close", state["tab"])
+        else:
+            sys.exit(f"No result waits for #{number} of {repo}.")
+        return
+    if state.get("phase") != "ready":
+        sys.exit(f"No result for #{number} of {repo}.")
+    save(path, **here())
+    status("working", title)  # herdr shows done only after work
+    status("idle", title)
+    key = page(path / "review.md")
+    save(path, opened_at=now().isoformat())
+    if key not in ("\n", "\r"):  # q, or ctrl+c
+        return
+    if os.environ.get("HERDR_PANE_ID"):
+        herdr("pane", "release-agent", os.environ["HERDR_PANE_ID"], "--source", "pr-review", "--agent", "review")
+    (path / "code").mkdir(exist_ok=True)
+    os.chdir(path / "code")  # Claude finds a session by its folder
+    os.execvp("claude", ["claude", "--resume", state["session"], *MODEL])
+
+
+def page(file):
+    """Show the result until you press Enter or q, in the viewer of progress-pane."""
+    sys.dont_write_bytecode = True
+    loader = SourceFileLoader("progress_pane", str(SKILL.parent.parent / "scripts/progress-pane"))
+    viewer = module_from_spec(spec_from_loader("progress_pane", loader))
+    loader.exec_module(viewer)
+    termios.tcflush(sys.stdin, termios.TCIFLUSH)  # keys from before the result was there
+    return viewer.view(str(file), "Enter open the session · q dismiss", ("\n", "\r", "q"))
+
+
+def table():
+    for path in folders():
+        state = load(path)
+        phase = state.get("phase") or "-"
+        if phase == "ready":
+            phase = f"{state['verdict']}{' (seen)' if state.get('opened_at') else ''}"
+        elif phase in ("waiting", "running") and not process(state):
+            phase = "dead"
+        print(
+            f"{path.name:28} {state.get('author', ''):20} {phase:28} {state.get('head', '')[:7]:8} {printable(state.get('title', ''))}"
+        )
+
+
+# --- tests
+
+
+def selftest():
+    at, minute = now(), datetime.timedelta(minutes=1)
+    base = dict(draft=False, bot=False, own=False, head="H2", decision="REVIEW_REQUIRED")
+
+    def pr(ago=99, **k):
+        return SimpleNamespace(**{**base, "pushed_at": at - ago * minute, **k})
+
+    def mine(commit, state="COMMENTED", ago=300):
+        return SimpleNamespace(state=state, commit=commit, at=at - ago * minute)
+
+    def result(head, opened=None):
+        return SimpleNamespace(head=head, opened_at=opened and at - opened * minute)
+
+    cases = [
+        ("draft", pr(draft=True), None, None, None),
+        ("bot", pr(bot=True), None, None, None),
+        ("your own PR", pr(own=True), None, None, None),
+        ("new, pushed 59 min ago", pr(59), None, None, None),
+        ("new, a colleague approved", pr(decision="APPROVED"), None, None, None),
+        ("this head already reviewed by us", pr(), None, result("H2"), None),
+        ("new, pushed 60 min ago", pr(60), None, None, "first"),
+        ("you commented at this head", pr(), mine("H2"), None, None),
+        ("you approved, then a push", pr(), mine("H1", "APPROVED"), None, None),
+        ("fixes pushed 59 min ago", pr(59), mine("H1"), None, None),
+        ("fixes pushed 60 min ago", pr(60), mine("H1"), None, "again"),
+        ("fixes pushed, a colleague approved meanwhile", pr(decision="APPROVED"), mine("H1"), None, "again"),
+        ("result not opened, new push", pr(), None, result("H1"), "first"),
+        ("result opened, nothing posted, new push", pr(), None, result("H1", 60), None),
+        ("result opened, then you posted, new push", pr(), mine("H1", ago=30), result("H1", 60), "again"),
+    ]
+    for name, *args, expected in cases:
+        assert wanted(*args, at) == expected, name
+
+    # The wrappers, with a stub in place of the real tool. It knows `made` (by this run) and `other`.
+    docker = """#!/bin/bash
+case "$*" in
+*inspect*made*) echo '{"pr-review": "pr-review-x-1"}' ;;
+*inspect*other*) echo null ;;
+*inspect*) exit 1 ;;
+*config*) echo "{\\"volumes\\": {\\"db\\": {\\"name\\": \\"$VOLUME\\"}}}" ;;
+images*) ;;
+*) echo "$@" ;;
+esac"""
+    label = "--label pr-review=pr-review-x-1"
+    calls = [  # tool, call, what the real tool gets (None: refused)
+        ("gh", "pr view 1", "pr view 1"),
+        (
+            "gh",
+            "api repos/o/r/pulls/1/comments --paginate --jq .[].body",
+            "api repos/o/r/pulls/1/comments --paginate --jq .[].body",
+        ),
+        ("gh", "api -X GET search/code -f q=x", "api -X GET search/code -f q=x"),
+        ("gh", "api graphql -f query={viewer{login}}", "api graphql -f query={viewer{login}}"),
+        ("gh", "api graphql -f query=mutation{x}", None),
+        ("gh", "api graphql --input q.json", None),
+        ("gh", "api -X POST repos/o/r/pulls/1/comments", None),
+        ("gh", "api -iXPOST repos/o/r/pulls/1/comments", None),
+        ("gh", "api --method=DELETE repos/o/r", None),
+        ("gh", "api repos/o/r/pulls/1/comments -f body=x", None),
+        ("gh", "api repos/o/r/pulls/1/comments --raw-field=body=x", None),
+        ("gh", "api repos/o/r/pulls/1/comments --input x.json", None),
+        ("gh", "pr comment 1 --body x", None),
+        ("gh", "pr review 1 --approve", None),
+        ("gh", "pr merge 1", None),
+        ("gh", "pr checkout 1", None),
+        ("gh", "auth token", None),
+        ("acli", "jira workitem view X-1", "jira workitem view X-1"),
+        ("acli", "jira workitem edit X-1", None),
+        ("docker", "ps -a", "ps -a"),
+        ("docker", "run -d postgres", f"run {label} -d postgres"),
+        ("docker", "container run -d postgres", f"container run {label} -d postgres"),
+        ("docker", "run -dv other:/data postgres", None),
+        ("docker", "run --mount type=volume,source=other,target=/data postgres", None),
+        ("docker", "build -t x .", f"build {label} -t x ."),
+        ("docker", "rm -f made", "rm -v -f made"),
+        ("docker", "rm -f made other", None),
+        ("docker", "container stop -t 5 other", None),
+        ("docker", "exec -it made rm other", "exec -it made rm other"),
+        ("docker", "exec other psql", None),
+        ("docker", "volume rm other", None),
+        ("docker", "volume prune -f", None),
+        ("docker", "system prune", None),
+        ("docker", "image rm x", None),
+        ("docker", "push x", None),
+        ("docker", "desktop stop", None),
+        ("docker", "-H tcp://x ps", None),
+        ("docker", "compose -f a.yml up -d", "compose -f a.yml up -d"),
+        ("docker", "compose down", "compose down -v"),
+        ("docker", "compose down --rmi all", None),
+        ("docker", "compose -p app down", None),
+        ("docker", "compose -papp down", None),
+        ("docker", "VOLUME=other compose down", None),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        for tool in "gh", "acli", "docker":
+            real = re.search(rf"/[\w/]*bin/{tool}\b", (SKILL / "bin" / tool).read_text()).group()
+            Path(tmp, tool).write_text((SKILL / "bin" / tool).read_text().replace(real, f"{tmp}/real-{tool}"))
+            Path(tmp, f"real-{tool}").write_text(docker if tool == "docker" else '#!/bin/bash\necho "$@"')
+            Path(tmp, tool).chmod(0o755)
+            Path(tmp, f"real-{tool}").chmod(0o755)
+        for tool, call, expected in calls:
+            env = {**os.environ, "PR_REVIEW_RUN": "pr-review-x-1", "PR_REVIEW_DIR": tmp, "VOLUME": "new"}
+            words = call.split()
+            if "=" in words[0]:
+                env.update([words.pop(0).split("=")])
+            done = subprocess.run([f"{tmp}/{tool}", *words], capture_output=True, text=True, env=env)
+            got = None if done.returncode else done.stdout.strip()
+            assert got == expected, (tool, call, got, done.stderr)
+    print(f"selftest ok: {len(cases)} cases of the rule, {len(calls)} calls of the wrappers")
+
+
+def main(command="", *args):
+    STATE.mkdir(parents=True, exist_ok=True)
+    if command == "tick" and args in ((), ("--dry-run",)):
+        tick(dry_run=bool(args))
+    elif (
+        command == "run"
+        and len(args) in (3, 4)
+        and args[0] in repos()
+        and args[1].isdigit()
+        and args[2] in ("first", "again")
+    ):
+        run(*args)
+    elif command == "show" and len(args) == 2:
+        show(*args)
+    elif command == "list" and not args:
+        table()
+    elif command == "clean" and not args:
+        with open(STATE / "lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)  # waits for a review that still runs
+            clean()
+    elif command == "--selftest":
+        selftest()
+    else:
+        sys.exit(__doc__)
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])
