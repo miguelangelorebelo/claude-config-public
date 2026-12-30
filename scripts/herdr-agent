@@ -9,7 +9,7 @@
 # Where a new agent goes:
 #   top-level caller           -> a new tab "└ <name>" in the caller's workspace
 #   agent started by this tool -> a pane split inside that agent's own tab
-# Env: AGENT_MODEL (default claude-opus-5-5)  AGENT_EFFORT (default max; xhigh for the agents that an agent starts)
+# Env: AGENT_MODEL (default claude-opus-5-6)  AGENT_EFFORT (default max; xhigh for the agents that an agent starts)
 # Generalizes jira-issue-to-merge/scripts/run_agent.sh.
 set -euo pipefail
 die() { echo "herdr-agent: $*" >&2; exit 1; }
@@ -55,7 +55,7 @@ BRIEF=${3:-}
 [ -s "$BRIEF" ] || die "no brief at '$BRIEF'"
 shift 3
 herdr agent get "$NAME" >/dev/null 2>&1 && die "an agent named $NAME already runs"
-MODEL=${AGENT_MODEL:-claude-opus-5-5}
+MODEL=${AGENT_MODEL:-claude-opus-5-6}
 # A top-level session's agents (tabs) run at max; the agents they start (panes) at xhigh.
 DEFAULT_EFFORT=max; [ -z "${HERDR_AGENT_NAME:-}" ] || DEFAULT_EFFORT=xhigh
 EFFORT=${AGENT_EFFORT:-$DEFAULT_EFFORT}

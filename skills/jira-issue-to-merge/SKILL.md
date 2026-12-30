@@ -1,6 +1,6 @@
 ---
 name: jira-issue-to-merge
-description: Work a Jira issue end to end the way Miguel does — intake, plan, fresh herdr agents on Opus 5.5 max that implement, review and fix, a herdr review-tab diff gate before any commit, type-atomic commits, PRs linked to the ticket, review rounds through an evaluator agent with short replies, merge with a release check, Jira transitions. Use when the user says "let's do this issue", pastes a Jira URL or key (e.g. PROJ-726), or asks to work, stack, review or merge a ticket.
+description: Work a Jira issue end to end the way Miguel does — intake, plan, fresh herdr agents on Opus 5.6 max that implement, review and fix, a herdr review-tab diff gate before any commit, type-atomic commits, PRs linked to the ticket, review rounds through an evaluator agent with short replies, merge with a release check, Jira transitions. Use when the user says "let's do this issue", pastes a Jira URL or key (e.g. PROJ-726), or asks to work, stack, review or merge a ticket.
 ---
 
 <objective>
@@ -26,7 +26,7 @@ Take a Jira issue from "To do" to merged on `main`: a plan Miguel approved, code
 </standing_rules>
 
 <agents>
-Each agent is a fresh Claude Code session in its own herdr tab, on **Opus 5.5 at max effort**. Start it with `scripts/run_agent.sh <name> <brief-file>`, through the Bash tool with `run_in_background: true`. The script opens the tab, pins `--model claude-opus-5-5 --effort max --permission-mode auto`, checks the model in the status line (an alias can resolve to an older model), sends the brief and waits. The task notification says when the agent is done; read its report with `herdr agent read <name> --source recent-unwrapped --lines 30`.
+Each agent is a fresh Claude Code session in its own herdr tab, on **Opus 5.6 at max effort**. Start it with `scripts/run_agent.sh <name> <brief-file>`, through the Bash tool with `run_in_background: true`. The script opens the tab, pins `--model claude-opus-5-6 --effort max --permission-mode auto`, checks the model in the status line (an alias can resolve to an older model), sends the brief and waits. The task notification says when the agent is done; read its report with `herdr agent read <name> --source recent-unwrapped --lines 30`.
 
 | Role | Brief (fill the `{{…}}`) | Writes | Then you |
 |---|---|---|---|
@@ -92,7 +92,7 @@ Each agent is a fresh Claude Code session in its own herdr tab, on **Opus 5.5 at
 - [ ] Ticket read, In Progress, preflight clean, branch named before any PR
 - [ ] Progress pane open from intake, each step marked when it changes, closed at the end
 - [ ] Plan approved; each rejection saved to memory
-- [ ] implement → review → fix by fresh Opus 5.5 max agents; findings verified; suite, ty and ruff green
+- [ ] implement → review → fix by fresh Opus 5.6 max agents; findings verified; suite, ty and ruff green
 - [ ] Gate: diffs in the review tab and drafts shown; "go ahead" received
 - [ ] Commits scripted, each code commit green, snapshot diff empty
 - [ ] PR linked, Jira Review, every thread answered (commit URL or one sentence)
