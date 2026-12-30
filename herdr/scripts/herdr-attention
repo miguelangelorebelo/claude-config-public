@@ -1,0 +1,221 @@
+#!/usr/bin/python3
+"""Attention helpers for herdr: a tab-bar summary, sidebar tokens and a jump key.
+
+herdr-attention status   Print one line for ui.tab_bar_right. Also report sidebar
+                         tokens: $wait and $place on agents that need you, and $diff
+                         on workspaces whose repo has uncommitted changes.
+herdr-attention jump     Focus the next agent that needs you: blocked first, then
+                         done, oldest first. Every waiting agent gets a turn before
+                         any repeats.
+"""
+
+import collections
+import glob
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+
+HERDR = os.environ.get("HERDR_BIN_PATH") or "herdr"
+SOURCE = "attention"
+TTL_MS = 180000  # tokens expire 3 min after the tab bar stops refreshing them
+REFRESH_S = 60  # re-send unchanged tokens well before they expire
+DIFF_EVERY_S = 15  # git stats per repo are recomputed at most this often
+WAITING = ("blocked", "done")
+STATE = os.path.join(
+    os.path.expanduser("~/.local/state/herdr-attention"),
+    hashlib.sha1(os.environ.get("HERDR_SOCKET_PATH", "default").encode()).hexdigest()[:10]
+    + ".json",
+)
+GIT_ENV = dict(os.environ, GIT_OPTIONAL_LOCKS="0")  # never take the index lock from agents
+
+
+def run(*cmd):
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=4, env=GIT_ENV)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return done.stdout if done.returncode == 0 else ""
+
+
+def snapshot():
+    return json.loads(run(HERDR, "api", "snapshot"))["result"]["snapshot"]
+
+
+def ago(seconds):
+    minutes = int(seconds // 60)
+    if minutes < 1:
+        return "<1m"
+    if minutes < 60:
+        return "%dm" % minutes
+    if minutes < 1440:
+        return "%dh" % (minutes // 60)
+    return "%dd" % (minutes // 1440)
+
+
+def since(agent, state):
+    """Epoch seconds when the agent entered its current state.
+
+    A Claude session's transcript stops changing when its turn ends or a dialog opens,
+    so its mtime is exact and survives restarts. Other agents fall back to the first
+    run that saw the current state.
+    """
+    seen = state.setdefault("seen", {})
+    if seen.get(agent["pane_id"], [None])[0] != agent["agent_status"]:
+        seen[agent["pane_id"]] = [agent["agent_status"], time.time()]
+    session = (agent.get("agent_session") or {}).get("value")
+    if agent.get("agent") == "claude" and session:
+        paths = state.setdefault("transcripts", {})
+        path = paths.get(session)
+        if not path or not os.path.exists(path):
+            hits = glob.glob(os.path.expanduser("~/.claude/projects/*/%s.jsonl" % session))
+            path = paths[session] = hits[0] if hits else None
+        if path:
+            return os.path.getmtime(path)
+    return seen[agent["pane_id"]][1]
+
+
+def repo_of(cwd, state, roots):
+    """The git top level of cwd, or '' outside a repo. Cached across runs."""
+    if cwd not in roots:
+        cached = state.get("roots", {})
+        roots[cwd] = cached[cwd] if cwd in cached else run("git", "-C", cwd, "rev-parse", "--show-toplevel").strip()
+    return roots[cwd]
+
+
+def diff_of(root, state):
+    """'+12 −3 ?2': uncommitted lines vs HEAD and untracked files; '' when clean."""
+    cache = state.setdefault("diffs", {})
+    value, at = cache.get(root, ("", 0))
+    if time.time() - at < DIFF_EVERY_S:
+        return value
+    added = removed = 0
+    for line in run("git", "-C", root, "diff", "HEAD", "--numstat").splitlines():
+        cols = line.split("\t")
+        added += int(cols[0]) if cols[0].isdigit() else 0
+        removed += int(cols[1]) if len(cols) > 1 and cols[1].isdigit() else 0
+    new = len(run("git", "-C", root, "ls-files", "--others", "--exclude-standard").splitlines())
+    parts = []
+    if added or removed:
+        parts.append("+%d −%d" % (added, removed))
+    if new:
+        parts.append("?%d" % new)
+    value = " ".join(parts)
+    cache[root] = (value, time.time())
+    return value
+
+
+def report(kind, target, tokens, state, keep):
+    """Send tokens when they change, and again before their TTL runs out."""
+    sent = state.setdefault("sent", {})
+    key = kind + ":" + target
+    keep.add(key)
+    last = sent.get(key)
+    if last and last[0] == tokens and (time.time() - last[1] < REFRESH_S or not any(tokens.values())):
+        return
+    args = [HERDR, kind, "report-metadata", target, "--source", SOURCE, "--ttl-ms", str(TTL_MS)]
+    for name, value in sorted(tokens.items()):
+        args += ["--token", "%s=%s" % (name, value)]
+    if kind == "pane":
+        args += ["--state-label", "blocked=needs you"]
+    run(*args)
+    sent[key] = [tokens, time.time()]
+
+
+def status():
+    try:
+        with open(STATE) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = {}
+    snap = snapshot()
+    agents = snap.get("agents", [])
+    labels = {w["workspace_id"]: w["label"] for w in snap.get("workspaces", [])}
+    keep = set()
+
+    for agent in agents:
+        entered = since(agent, state)
+        waiting = agent["agent_status"] in WAITING
+        report(
+            "pane",
+            agent["pane_id"],
+            {
+                "wait": ago(time.time() - entered) if waiting else "",
+                "place": labels.get(agent["workspace_id"], "") if waiting else "",
+            },
+            state,
+            keep,
+        )
+
+    roots, repos = {}, collections.defaultdict(collections.Counter)
+    for pane in snap.get("panes", []):
+        cwd = pane.get("foreground_cwd") or pane.get("cwd")
+        root = cwd and repo_of(cwd, state, roots)
+        if root:
+            repos[pane["workspace_id"]][root] += 1
+    for workspace in labels:
+        root = repos[workspace].most_common(1)[0][0] if repos[workspace] else None
+        report("workspace", workspace, {"diff": diff_of(root, state) if root else ""}, state, keep)
+
+    state["roots"] = roots
+    state["diffs"] = {k: v for k, v in state.get("diffs", {}).items() if k in roots.values()}
+    state["sent"] = {k: v for k, v in state.get("sent", {}).items() if k in keep}
+    live = {a["pane_id"] for a in agents}
+    state["seen"] = {k: v for k, v in state.get("seen", {}).items() if k in live}
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = "%s.%d.tmp" % (STATE, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, STATE)
+
+    count = collections.Counter(a["agent_status"] for a in agents)
+    blocked, done, working = count["blocked"], count["done"], count["working"]
+    parts = []
+    if blocked:
+        parts.append("× %d need%s you" % (blocked, "s" if blocked == 1 else ""))
+    if done:
+        parts.append("✓ %d done" % done)
+    if not blocked and not done:
+        parts.append("nothing waiting")
+    if working:
+        parts.append("◐ %d working" % working)
+    print("  ".join(parts))
+
+
+def jump():
+    """Visit every waiting agent once, in queue order, before any repeats."""
+    snap = snapshot()
+    waiting = [a for a in snap.get("agents", []) if a["agent_status"] in WAITING]
+    waiting.sort(key=lambda a: (a["agent_status"] != "blocked", a.get("state_change_seq", 0)))
+    queue = [a["pane_id"] for a in waiting]
+    others = [p for p in queue if p != snap.get("focused_pane_id")]
+    if not others:
+        run(HERDR, "notification", "show", "Nothing else is waiting", "--body", "No other agent needs you right now.")
+        return
+    rounds = STATE.replace(".json", ".jump.json")
+    try:
+        with open(rounds) as f:
+            visited = [p for p in json.load(f) if p in queue]
+    except (OSError, ValueError):
+        visited = []
+    fresh = [p for p in others if p not in visited]
+    if not fresh:  # every waiting agent had its turn: start a new round
+        visited, fresh = [], others
+    run(HERDR, "agent", "focus", fresh[0])
+    os.makedirs(os.path.dirname(rounds), exist_ok=True)
+    with open(rounds, "w") as f:
+        json.dump(visited + [fresh[0]], f)
+
+
+if __name__ == "__main__":
+    try:
+        {"status": status, "jump": jump}[sys.argv[1] if len(sys.argv) > 1 else "status"]()
+    except Exception as error:  # the tab bar shows nothing on failure; keep a short trace
+        log = os.path.join(os.path.dirname(STATE), "error.log")
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        if not os.path.exists(log) or os.path.getsize(log) < 100000:
+            with open(log, "a") as f:
+                f.write("%s %s: %r\n" % (time.strftime("%F %T"), sys.argv[1:], error))
+        sys.exit(1)

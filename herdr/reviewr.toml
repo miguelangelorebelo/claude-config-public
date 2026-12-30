@@ -1,0 +1,14 @@
+# Settings of the reviewr plugin, the review tab. This file goes to
+# ~/.config/herdr/plugins/config/persiyanov.reviewr/config.toml.
+# prefix+d opens reviewr as its own full-width tab in the current workspace,
+# so a diff gets the whole screen instead of a narrow split beside the agent.
+toggle_placement = "tab"
+
+# Everything the branch changed vs main, committed or not: the PR as reviewers see it.
+# Press u for uncommitted only, t for the agent's last turn.
+default_scope = "branch"
+
+# File list on the left, like VS Code's Source Control view.
+navigator_position = "left"
+
+theme = "tokyo-night"

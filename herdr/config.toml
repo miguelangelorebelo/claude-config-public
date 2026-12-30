@@ -1,0 +1,92 @@
+# Attention-first herdr. This file goes to ~/.config/herdr/config.toml.
+# After an edit: herdr server reload-config
+onboarding = false
+
+# GitHub Dark Default, the same palette as my terminal and VS Code.
+# State colors: red = needs you, green = done, yellow = working, gray = idle.
+[theme]
+name = "catppuccin"
+
+[theme.custom]
+panel_bg = "reset"
+sidebar_bg = "#010409"
+active_row_bg = "#21262d"
+selection_bg = "#1d3354"
+surface0 = "#161b22"
+surface1 = "#21262d"
+surface_dim = "#0d1117"
+overlay0 = "#6e7681"
+overlay1 = "#8b949e"
+text = "#e6edf3"
+subtext0 = "#b1bac4"
+accent = "#58a6ff"
+blue = "#58a6ff"
+teal = "#3fb950"
+green = "#6e7681"
+yellow = "#d29922"
+peach = "#ffa657"
+red = "#f85149"
+mauve = "#bc8cff"
+
+[ui]
+# Agents that need you first: the sidebar becomes an attention queue.
+agent_panel_sort = "priority"
+status_indicators = "symbols"
+show_agent_labels_on_pane_borders = true
+sidebar_width = 34
+sidebar_max_width = 44
+# Right of the tab bar: "× 1 needs you  ✓ 2 done  ◐ 1 working" and the time.
+tab_bar_right = [
+  { type = "zoom" },
+  { type = "command", command = "$HOME/.config/herdr/scripts/herdr-attention status", interval_seconds = 3, timeout_seconds = 8 },
+  { type = "datetime", format = "%H:%M" },
+]
+tab_bar_right_separator = "  "
+
+# One line per space; a second line only for a feature branch.
+# $diff = uncommitted changes in the space's repo (from herdr-attention).
+[ui.sidebar.spaces]
+row_gap = 0
+rows = [
+  ["state_icon", "workspace", { token = "$diff", fg = "#3fb950" }],
+  [{ token = "branch", dim = true, rules = [{ equals = "main", hide = true }, { equals = "master", hide = true }] }, "git_status"],
+]
+
+# One line per agent: icon + session title (+ "from <parent>" for sub-agents that
+# herdr-agent started). Agents that need you get a second line: state, how long
+# they have waited, and where they are.
+[ui.sidebar.agents]
+row_gap = 0
+rows = [
+  ["state_icon", "terminal_title_stripped", { token = "$parent", dim = true }],
+  [
+    { token = "state_text", rules = [
+      { equals = "needs you", fg = "#f85149", bold = true },
+      { equals = "blocked", ignore_case = true, fg = "#f85149", bold = true },
+      { equals = "done", ignore_case = true, fg = "#3fb950", bold = true },
+      { equals = "working", ignore_case = true, hide = true },
+      { equals = "idle", ignore_case = true, hide = true },
+      { equals = "unknown", ignore_case = true, hide = true },
+    ] },
+    { token = "$wait", fg = "#d29922" },
+    { token = "$place", dim = true },
+  ],
+]
+
+[ui.toast]
+delivery = "herdr"
+
+# prefix+a: jump to the next agent that needs you (blocked first, then done).
+[[keys.command]]
+key = "prefix+a"
+type = "shell"
+command = "$HOME/.config/herdr/scripts/herdr-attention jump"
+description = "Jump to the agent that needs you"
+
+# prefix+d: go to the Review tab (reviewr) of this pane's repo; press again to go back.
+# Claude's edits open that tab by themselves (PostToolUse hook -> herdr-review ensure).
+[[keys.command]]
+key = "prefix+d"
+type = "shell"
+command = "$HOME/.config/herdr/scripts/herdr-review show"
+description = "Review tab: go there / go back"

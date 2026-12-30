@@ -15,6 +15,8 @@ Company-specific files and my auto-memory are not in this repo.
 | `statusline.sh` | Status line script (needs `jq`, `bc`, `git`) |
 | `hooks/` | herdr hooks: agent state and session context |
 | `scripts/` | `herdr-agent` starts Claude agents in herdr tabs · `progress-pane` shows a live markdown file in a pane |
+| `herdr/` | herdr config: agents that need you come first, a jump key, and a review tab that opens when Claude edits a repo |
+| `shell.zsh` | Starts `claude` at max effort |
 | `skills/` | My skills: commit, create-pr, herdr, jira-issue-to-merge, orchestrate-topics, review, simple-english, sync-main |
 | `skills-archive/` | Skills I no longer use |
 
@@ -23,6 +25,8 @@ Company-specific files and my auto-memory are not in this repo.
 Copy what you want into `~/.claude`.
 
 - Read `settings.json` before you copy it. It sets auto mode, skips the auto-mode prompt, adds a "clear context" option to the plan menu, and runs hooks that need `rtk` and `herdr`.
+- `settings.json` and `herdr/config.toml` call scripts in `~/.config/herdr/scripts/`. Copy `herdr/` to `~/.config/herdr/`, move `reviewr.toml` to the place that its first lines name, and run `herdr plugin install persiyanov/herdr-reviewr`.
+- `CLAUDE.md` uses the `ponytail` skill: `npx skills add DietrichGebert/ponytail --global`.
 - Some parts need `gh`, `uv`, `jq`, `bc`, `rtk` or `herdr`. Skills that use Jira, Notion or Slack need those plugins.
 - `skills/jira-issue-to-merge/references/repo.md` is an empty template. Fill it in for your repo.
 

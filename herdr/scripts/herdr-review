@@ -1,0 +1,150 @@
+#!/usr/bin/python3
+"""Review tab for herdr: reviewr in its own tab, one per workspace and repo.
+
+herdr-review ensure   Claude Code PostToolUse hook (async). Reads the hook JSON on
+                      stdin. When the edited file is in a git repo, it opens a review
+                      tab for that repo in the session's workspace, without focus.
+herdr-review show     herdr key (ctrl+b d). Goes to the review tab of the focused
+                      pane's repo and opens it if needed. From a review tab, goes back.
+"""
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+
+HERDR = os.environ.get("HERDR_BIN_PATH") or "herdr"
+PLUGIN = "persiyanov.reviewr"
+RECHECK_S = 60  # edits come in bursts: trust a seen review tab for this long
+STATE = os.path.join(
+    os.path.expanduser("~/.local/state/herdr-review"),
+    hashlib.sha1(os.environ.get("HERDR_SOCKET_PATH", "default").encode()).hexdigest()[:10] + ".json",
+)
+
+
+def run(*cmd):
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return done.stdout if done.returncode == 0 else ""
+
+
+def herdr(*args):
+    out = run(HERDR, *args)
+    return json.loads(out)["result"] if out else {}
+
+
+def repo_of(path):
+    """Git top level of a file or folder, or '' outside a repo."""
+    folder = path if os.path.isdir(path) else os.path.dirname(path)
+    while folder and not os.path.isdir(folder):  # a deleted file's folder may be gone too
+        folder = os.path.dirname(folder)
+    root = run("git", "-C", folder, "rev-parse", "--show-toplevel").strip() if folder else ""
+    return os.path.realpath(root) if root else ""
+
+
+def review_panes(workspace):
+    """{repo: pane} for the reviewr panes of a workspace, however they were opened."""
+    found = {}
+    for pane in herdr("pane", "list", "--workspace", workspace).get("panes", []):
+        if pane.get("label") != "reviewr":
+            continue
+        procs = herdr("pane", "process-info", "--pane", pane["pane_id"]).get("process_info", {})
+        if any(p.get("name") == "herdr-reviewr" for p in procs.get("foreground_processes", [])):
+            found.setdefault(repo_of(pane.get("cwd") or ""), pane)
+    return found
+
+
+def open_tab(workspace, repo, focus):
+    pane = herdr(
+        "plugin", "pane", "open", "--plugin", PLUGIN, "--entrypoint", "pane", "--placement", "tab",
+        "--workspace", workspace, "--cwd", repo, "--focus" if focus else "--no-focus",
+    ).get("plugin_pane", {}).get("pane", {})
+    if pane.get("tab_id"):
+        label = herdr("workspace", "get", workspace).get("workspace", {}).get("label")
+        name = os.path.basename(repo)
+        run(HERDR, "tab", "rename", pane["tab_id"], "review" if name == label else "review · " + name)
+    return pane
+
+
+def load():
+    try:
+        with open(STATE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save(state):
+    os.makedirs(os.path.dirname(STATE), exist_ok=True)
+    tmp = "%s.%d.tmp" % (STATE, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, STATE)
+
+
+def ensure():
+    if os.environ.get("HERDR_ENV") != "1":
+        return
+    hook = json.load(sys.stdin)
+    tool_input = hook.get("tool_input") or {}
+    path = tool_input.get("file_path") or tool_input.get("notebook_path")
+    repo = repo_of(path) if path else ""
+    cwd = os.path.realpath(hook.get("cwd") or os.getcwd())
+    # Only the repo in question: the one the session runs in, or one below its folder.
+    # Memory and ~/.claude edits, or a peek into another repo, open nothing.
+    if not repo or not (cwd == repo or cwd.startswith(repo + os.sep) or repo.startswith(cwd + os.sep)):
+        return
+    workspace = herdr("pane", "current", "--current").get("pane", {}).get("workspace_id")
+    if not workspace:
+        return
+    state, key = load(), workspace + "|" + repo
+    if time.time() - state.get("seen", {}).get(key, 0) < RECHECK_S:
+        return
+    if repo not in review_panes(workspace):
+        open_tab(workspace, repo, focus=False)
+    state.setdefault("seen", {})[key] = time.time()
+    save(state)
+
+
+def show():
+    workspace = os.environ.get("HERDR_ACTIVE_WORKSPACE_ID")
+    tab = os.environ.get("HERDR_ACTIVE_TAB_ID")
+    if not workspace:
+        return
+    state, panes = load(), review_panes(workspace)
+    back = state.setdefault("back", {})
+    if any(p["tab_id"] == tab for p in panes.values()):  # on a review tab: go back
+        tabs = {t["tab_id"] for t in herdr("tab", "list", "--workspace", workspace).get("tabs", [])}
+        if back.get(workspace) in tabs:
+            run(HERDR, "tab", "focus", back[workspace])
+        return
+    repo = repo_of(os.environ.get("HERDR_ACTIVE_PANE_CWD") or "")
+    if repo:
+        pane = panes.get(repo)
+    else:  # e.g. a workspace on ~/Desktop/Repos: use its review tab if there is just one
+        pane = next(iter(panes.values())) if len(panes) == 1 else None
+    if pane:
+        run(HERDR, "tab", "focus", pane["tab_id"])
+    elif repo:
+        open_tab(workspace, repo, focus=True)
+    else:
+        run(HERDR, "notification", "show", "No git repo here", "--body", "Focus a pane inside a repo, then press it again.")
+        return
+    back[workspace] = tab
+    save(state)
+
+
+if __name__ == "__main__":
+    try:
+        {"ensure": ensure, "show": show}[sys.argv[1]]()
+    except Exception as error:  # a hook must never disturb the session; keep a short trace
+        log = os.path.join(os.path.dirname(STATE), "error.log")
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        if not os.path.exists(log) or os.path.getsize(log) < 100000:
+            with open(log, "a") as f:
+                f.write("%s %s: %r\n" % (time.strftime("%F %T"), sys.argv[1:], error))
+    sys.exit(0)
