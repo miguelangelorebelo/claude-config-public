@@ -343,7 +343,7 @@ fi
 maxw=$(( ${COLUMNS:-120} - 2 )); (( maxw < 20 )) && maxw=20
 
 # visible width of every segment: strip SGR colors and OSC 8 links in one sed pass (all glyphs used are single-width)
-mapfile -t plain < <(printf '%s\n' "${SEG_TXT[@]}" | sed -E $'s/\e\\[[0-9;]*m//g; s/\e\\]8;;[^\e]*\e\\\\//g')
+plain=(); while IFS= read -r line; do plain+=("$line"); done < <(printf '%s\n' "${SEG_TXT[@]}" | sed -E $'s/\e\\[[0-9;]*m//g; s/\e\\]8;;[^\e]*\e\\\\//g')
 for i in "${!SEG_TXT[@]}"; do SEG_W[i]=${#plain[i]}; done
 
 compose() { # compose VAR MAXW IDX...  → joins segments, dropping lowest-priority ones until they fit
