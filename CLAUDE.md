@@ -9,6 +9,7 @@ Jira instance: `<your-site>.atlassian.net`.
 - All imports absolute (no relative imports)
 - Async-first patterns (FastAPI, async/await)
 - On coding tasks, use the `ponytail` skill at the `lite` level (`/ponytail lite`)
+- Remove throwaway containers with `docker rm -fv`: without `-v`, their volumes stay on disk
 
 ## Plans
 
