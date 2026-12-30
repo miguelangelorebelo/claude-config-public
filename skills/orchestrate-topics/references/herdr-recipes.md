@@ -33,7 +33,7 @@ A=t1-auth                               # [a-z][a-z0-9_-]{0,31}, unique among th
 OUT=$(herdr tab create --workspace "$HERDR_WORKSPACE_ID" --label "$A" --cwd "$R" --no-focus)
 TAB=$(printf '%s' "$OUT" | python3 -c "import sys,json;print(json.load(sys.stdin)['result']['tab']['tab_id'])")
 PANE=$(printf '%s' "$OUT" | python3 -c "import sys,json;print(json.load(sys.stdin)['result']['root_pane']['pane_id'])")
-herdr agent start "$A" --kind claude --pane "$PANE" --timeout 60000 -- -n "$A" --permission-mode plan --effort max
+herdr agent start "$A" --kind claude --pane "$PANE" --timeout 60000 -- -n "$A" --permission-mode plan --effort max --settings '{"showClearContextOnPlanAccept":false}'
 herdr agent prompt "$A" "You are topic agent $A. The orchestrator is <orch>. Read <lab>/RULES.md, then <lab>/topics/01-auth/BRIEF.md. Plan first. Report only with SendMessage to <orch>."
 echo "tab=$TAB pane=$PANE"
 ```
@@ -41,6 +41,7 @@ echo "tab=$TAB pane=$PANE"
 - Run the block in one Bash call. Shell variables do not survive between Bash calls.
 - Start each agent in the repo root, never in its worktree. Git ignores the lab, so the lab exists only in the main tree. The agent edits its worktree by path. (The deny rules of the repo apply in its worktrees too. That was tested.)
 - `--effort max` is the default for a topic agent, and `--effort xhigh` for an agent that a topic agent starts in a pane of its tab. Use another level only when the user asks for it.
+- `--settings` hides the option "Yes, clear context …" in the plan dialog. The agent needs its brief and `RULES.md` after the approval, so its context must stay.
 - The kickoff prompt only points to files. The brief holds the user's words and the task.
 - Record `$TAB` and `$PANE` in the playbook (section 3).
 - If `agent start` returns `agent_not_ready`, a dialog opened at startup. Read the screen (section 4), and ask the user before you answer it.

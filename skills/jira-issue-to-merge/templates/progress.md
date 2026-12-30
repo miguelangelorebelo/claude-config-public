@@ -4,10 +4,10 @@
 
 ## Plan
 
-- ⬜ **Intake**
-  _Ticket read, In Progress, preflight clean, branch created._
-- ⬜ **Plan** 👤
-  _Miguel approves the plan._
+- ✅ **Plan** 👤
+  _Ticket read, preflight clean, Miguel approved the plan._
+- ⬜ **Start**
+  _Rules saved, Jira In Progress, branch created._
 
 ## Code
 

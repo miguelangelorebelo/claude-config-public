@@ -120,6 +120,7 @@
   "tui": "fullscreen",
   "theme": "dark",
   "autoCompactWindow": 700000,
+  "showClearContextOnPlanAccept": true,
   "idleCompaction": false,
   "agentPushNotifEnabled": true,
   "skipAutoPermissionPrompt": true

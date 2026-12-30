@@ -22,6 +22,6 @@ Company-specific files and my auto-memory are not in this repo.
 
 Copy what you want into `~/.claude`.
 
-- Read `settings.json` before you copy it. It sets auto mode, skips the auto-mode prompt, and runs hooks that need `rtk` and `herdr`.
+- Read `settings.json` before you copy it. It sets auto mode, skips the auto-mode prompt, adds a "clear context" option to the plan menu, and runs hooks that need `rtk` and `herdr`.
 - Some parts need `gh`, `uv`, `jq`, `bc`, `rtk` or `herdr`. Skills that use Jira, Notion or Slack need those plugins.
 - `skills/jira-issue-to-merge/references/repo.md` is an empty template. Fill it in for your repo.

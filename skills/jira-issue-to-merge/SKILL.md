@@ -22,7 +22,7 @@ Take a Jira issue from "To do" to merged on `main`: a plan Miguel approved, code
 | Jira | In Progress before work, Review when the PR opens, Done after merge. Never comment on Jira. |
 | Inputs | Ticket materials (`materials/`, PDFs, drafts) stay uncommitted: `.git/info/exclude`, and never `git add -A` without pathspecs. |
 | Speed | Read only what the step needs. Agents run in the background; prepare the gate while they work; ping Miguel with `herdr notification show "<title>" --body "<what>" --sound request`. |
-| Progress | From intake until the last step, a pane beside this session shows `$S/progress.md` (`$S` is this session's scratchpad). Mark a step when it starts, ends or waits for Miguel: ✅ done · 🔄 in progress · ⬜ to do · 👤 needs Miguel, with one short line under each step that says what it means. |
+| Progress | From the approval until the last step, a pane beside this session shows `$S/progress.md` (`$S` is this session's scratchpad). Mark a step when it starts, ends or waits for Miguel: ✅ done · 🔄 in progress · ⬜ to do · 👤 needs Miguel, with one short line under each step that says what it means. |
 </standing_rules>
 
 <agents>
@@ -43,20 +43,26 @@ Each agent is a fresh Claude Code session in its own herdr tab, on **Opus 5.6 at
 
 <flow>
 
-## 0. Intake
+## 0. Intake (read only)
 1. `getJiraIssue` (Atlassian plugin) for the description, parent and links. Line numbers in tickets are usually stale: check the file.
-2. Jira → In Progress (`transitionJiraIssue`; the transition ids are in `references/repo.md`).
-3. `scripts/preflight.sh`: it prints only problems.
-4. `git fetch origin`, fast-forward `main`, and create the branch `<KEY>-<n>-<kebab>` now. Renaming it later closes its PR.
-5. Read the files the ticket names and the ADR sections it cites. Use one `Explore` agent only when the code path is unknown.
-6. Copy `templates/progress.md` to `$S/progress.md`. Fill in the ticket and add the steps it needs (for example a staging run and a prod run). Then open it: `~/.claude/scripts/progress-pane open $S/progress.md "<KEY> progress"`. The pane reloads the file when it changes and keeps Miguel's scroll position.
+2. `scripts/preflight.sh`: it prints only problems.
+3. `git fetch origin`. If `main` is behind, read the files from `origin/main`.
+4. Read the files the ticket names and the ADR sections it cites. Use one `Explore` agent only when the code path is unknown.
 
 ## 1. Plan (plan mode, in this session)
 - Climb the ponytail ladder: does it need to exist; is it already in the repo; the stdlib; one line; only then new code.
 - Decide and state defaults. Ask only when the answers mean different work (`AskUserQuestion`, at most 4 questions, recommended option first).
-- The plan file becomes the implementer's brief: decisions table, the change per file, tests, docs, checks, commit list, PR plan. Keep it short. A rejection carries a rule: save it to memory.
+- The plan file becomes the implementer's brief: decisions table, the change per file, tests, docs, checks, commit list, PR plan. Keep it short. A rejection carries a rule: list it in the plan, to save to memory in step 2.
+- Miguel's approval clears this context, so the plan is the whole handoff. Its first line: "Load the `jira-issue-to-merge` skill and start at step 2. Ticket: <KEY>. This plan: <full path>." Point to this skill, do not copy its rules.
 
 ## 2. Implement → review → fix (agents)
+First, right after the approval:
+1. Save the rules from rejected plans to memory.
+2. Jira → In Progress (`transitionJiraIssue`; the transition ids are in `references/repo.md`).
+3. Fast-forward `main`, and create the branch `<KEY>-<n>-<kebab>` now. Renaming it later closes its PR.
+4. Copy `templates/progress.md` to `$S/progress.md`. Fill in the ticket and add the steps it needs (for example a staging run and a prod run). Then open it: `~/.claude/scripts/progress-pane open $S/progress.md "<KEY> progress"`. The pane reloads the file when it changes and keeps Miguel's scroll position.
+
+Then the agents:
 - implement → review → verify the findings → fix (kept findings only).
 - Then run the checks yourself: the full suite, `ty`, ruff on `apps/<app>` only, and a real run of what changed (evals when eval code changed, against the vLLM that already runs; never start or download a model). Grep the diff for `ADR-[0-9]{4}|<KEY>-[0-9]+`.
 
@@ -89,9 +95,9 @@ Each agent is a fresh Claude Code session in its own herdr tab, on **Opus 5.6 at
 </flow>
 
 <checklist>
-- [ ] Ticket read, In Progress, preflight clean, branch named before any PR
-- [ ] Progress pane open from intake, each step marked when it changes, closed at the end
-- [ ] Plan approved; each rejection saved to memory
+- [ ] Ticket read and preflight clean before the plan
+- [ ] Plan approved; then rejection rules saved, In Progress, branch named before any PR
+- [ ] Progress pane open from the approval, each step marked when it changes, closed at the end
 - [ ] implement → review → fix by fresh Opus 5.6 max agents; findings verified; suite, ty and ruff green
 - [ ] Gate: diffs in the review tab and drafts shown; "go ahead" received
 - [ ] Commits scripted, each code commit green, snapshot diff empty

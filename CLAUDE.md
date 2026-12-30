@@ -10,6 +10,12 @@ Jira instance: `<your-site>.atlassian.net`.
 - Async-first patterns (FastAPI, async/await)
 - On coding tasks, use the `ponytail` skill at the `lite` level (`/ponytail lite`)
 
+## Plans
+
+- The user approves a plan and clears the context in one step, so the plan is the whole handoff: decisions, facts already checked, files, commands, checks, and the skill to load first
+- List rules from rejected plans as step 1: save them to memory
+- After approval, start the work: no handoff notes, no resume prompt, no stop. Gates on diffs, commits and posts still apply
+
 ## Git
 
 - Commit format: `type(scope): description` — single-line only, lowercase verb, no period, under 80 chars
